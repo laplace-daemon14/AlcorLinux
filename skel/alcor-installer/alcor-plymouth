@@ -1,0 +1,129 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+readonly THEMES_DIR="/usr/share/plymouth/themes"
+
+usage() {
+    cat <<'USAGE'
+Alcor Plymouth theme manager
+
+Usage:
+  sudo alcor-plymouth daily
+  sudo alcor-plymouth carma
+  sudo alcor-plymouth pentest
+  sudo alcor-plymouth expert
+
+Profile mapping:
+  daily   -> Dalcor
+  carma   -> Calcor
+  pentest -> alcor
+  expert  -> alcor
+USAGE
+}
+
+fail() {
+    printf '[!] [Alcor Plymouth] %s\n' "$*" >&2
+    exit 1
+}
+
+if [[ $# -ne 1 ]]; then
+    usage
+    exit 2
+fi
+
+case "${1,,}" in
+    -h|--help|help)
+        usage
+        exit 0
+        ;;
+    daily)
+        theme="Dalcor"
+        ;;
+    carma)
+        theme="Calcor"
+        ;;
+    pentest|expert)
+        theme="alcor"
+        ;;
+    *)
+        usage >&2
+        fail "Unknown profile: $1"
+        ;;
+esac
+
+if (( EUID != 0 )); then
+    fail "Root privileges are required. Run: sudo alcor-plymouth $1"
+fi
+
+if ! command -v plymouth-set-default-theme >/dev/null 2>&1; then
+    fail "plymouth-set-default-theme is missing. Install the plymouth package first."
+fi
+
+if ! command -v mkinitcpio >/dev/null 2>&1; then
+    fail "mkinitcpio is missing; cannot safely rebuild the boot images."
+fi
+
+conf="/etc/mkinitcpio.conf"
+[[ -r "$conf" ]] || fail "mkinitcpio configuration is missing: $conf"
+
+# Read the effective HOOKS assignment without sourcing shell code from the
+# configuration file. Plymouth must be included in every generated initramfs.
+if ! python3 - "$conf" <<'PYHOOK'
+import re
+import shlex
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+text = path.read_text(encoding="utf-8")
+assignments = re.findall(
+    r"(?ms)^[ \t]*HOOKS[ \t]*=[ \t]*\((.*?)\)",
+    "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#")),
+)
+if not assignments:
+    print(f"[!] [Alcor Plymouth] No HOOKS array found in {path}", file=sys.stderr)
+    raise SystemExit(1)
+
+try:
+    hooks = shlex.split(assignments[-1], comments=True, posix=True)
+except ValueError as exc:
+    print(f"[!] [Alcor Plymouth] Could not parse HOOKS in {path}: {exc}", file=sys.stderr)
+    raise SystemExit(1)
+
+if "plymouth" not in hooks:
+    print(
+        f"[!] [Alcor Plymouth] The 'plymouth' hook is missing from {path}. "
+        "The installed-system backend must add it before regenerating initramfs.",
+        file=sys.stderr,
+    )
+    raise SystemExit(1)
+PYHOOK
+then
+    exit 1
+fi
+
+theme_dir="$THEMES_DIR/$theme"
+theme_file="$theme_dir/$theme.plymouth"
+[[ -d "$theme_dir" ]] || fail "Theme directory is missing: $theme_dir"
+[[ -s "$theme_file" ]] || fail "Theme descriptor is missing: $theme_file"
+
+# Verify the script module theme assets before changing the active theme.
+if [[ "$theme" == "alcor" ]]; then
+    [[ -s "$theme_dir/alcor.script" ]] || fail "Alcor script is missing."
+else
+    [[ -s "$theme_dir/$theme.script" ]] || fail "$theme script is missing."
+    for ((frame = 1; frame <= 110; frame++)); do
+        printf -v frame_name 'frame-%04d.png' "$frame"
+        [[ -s "$theme_dir/$frame_name" ]] || fail "$theme is incomplete; missing $frame_name"
+    done
+fi
+
+printf '[*] [Alcor Plymouth] Profile: %s\n' "${1,,}"
+printf '[*] [Alcor Plymouth] Theme: %s\n' "$theme"
+printf '[*] [Alcor Plymouth] Updating theme and rebuilding initramfs...\n'
+
+plymouth-set-default-theme -R "$theme" || fail "Plymouth theme update or initramfs rebuild failed."
+
+printf '[+] [Alcor Plymouth] Active theme: '
+plymouth-set-default-theme
+printf '[+] [Alcor Plymouth] Initramfs rebuilt successfully.\n'

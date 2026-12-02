@@ -1,0 +1,498 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+CONTAINER_NAME="algol"
+CONTAINER_IMAGE="docker.io/library/archlinux:latest"
+CONTAINER_ADDITIONAL_PACKAGES="diffutils inetutils"
+ALCOR_ALGOL_INIT_VERSION="rootful-algol-20261129-1"
+SELECTION_FILE="${ALCOR_SELECTION_FILE:-/etc/alcor/selection.txt}"
+PACMAN_ROUTER="${ALCOR_PACMAN_ROUTER:-/usr/local/bin/pacman}"
+SELECTED_PACKAGES=()
+SELECTED_COMMUNITY_PACKAGES=()
+SELECTED_COMMUNITY_CLI_TOOLS=()
+
+log() {
+    echo "[Alcor] $*"
+}
+
+on_error() {
+    local exit_code=$?
+    echo "[!] [Alcor] Algol initialization failed at line ${BASH_LINENO[0]} (exit ${exit_code})." >&2
+    exit "$exit_code"
+}
+trap on_error ERR
+
+if [[ "$EUID" -eq 0 ]]; then
+    echo "[!] [Alcor] Run algol-init as your regular desktop user, without sudo." >&2
+    echo "[!] [Alcor] Distrobox's --root flag requests rootful container access itself." >&2
+    exit 1
+fi
+
+log "algol-init build: $ALCOR_ALGOL_INIT_VERSION"
+
+is_firstboot_rootful() {
+    [[ "${ALCOR_FIRSTBOOT_ROOTFUL:-0}" == "1" && "$EUID" -ne 0 ]]
+}
+
+algol_enter() {
+    if is_firstboot_rootful; then
+        local -a command=("$@")
+        local desktop_user="${ALCOR_DESKTOP_USER:-$USER}"
+        local desktop_home="${ALCOR_DESKTOP_HOME:-$HOME}"
+        local podman_bin="${ALCOR_PODMAN_BIN:-/usr/bin/podman}"
+
+        # Run administrative operations as container root. This avoids both
+        # host-side sudo prompts and sudo prompts inside the rootful container.
+        if [[ "${command[0]:-}" == "sudo" ]]; then
+            command=("${command[@]:1}")
+        fi
+        (( ${#command[@]} > 0 )) || return 0
+
+        # Some existing setup scripts call sudo internally. They are already
+        # running as UID 0 in this firstboot-only path, so make sudo a passthrough.
+        if [[ "${command[0]:-}" == "bash" && "${command[1]:-}" == "-c" && ${#command[@]} -ge 3 ]]; then
+            command[2]=$'sudo() { command "$@"; }\nexport -f sudo\n'"${command[2]}"
+        fi
+
+        sudo -n "$podman_bin" exec \
+            --user 0 \
+            --workdir / \
+            --env "HOME=$desktop_home" \
+            --env "USER=$desktop_user" \
+            --env "LOGNAME=$desktop_user" \
+            --env "XDG_CONFIG_HOME=$desktop_home/.config" \
+            --env "XDG_DATA_HOME=$desktop_home/.local/share" \
+            --env "XDG_CACHE_HOME=$desktop_home/.cache" \
+            --env "CONTAINER_ID=$CONTAINER_NAME" \
+            --env "DISTROBOX_ENTER_PATH=${ALCOR_DISTROBOX_ENTER_BIN:-/usr/bin/distrobox-enter}" \
+            "$CONTAINER_NAME" "${command[@]}"
+    else
+        distrobox-enter --root --name "$CONTAINER_NAME" -- "$@"
+    fi
+}
+
+configure_firstboot_container_account() {
+    is_firstboot_rootful || return 0
+
+    local desktop_user="${ALCOR_DESKTOP_USER:-$USER}"
+    local podman_bin="${ALCOR_PODMAN_BIN:-/usr/bin/podman}"
+    local password_hash="${ALCOR_HOST_PASSWORD_HASH:-}"
+
+    case "$password_hash" in
+        ""|\!*|\**)
+            echo "[!] [Alcor] No usable desktop password hash was supplied for rootful Algol." >&2
+            return 1
+            ;;
+    esac
+
+    if ! sudo -n "$podman_bin" exec --user 0 "$CONTAINER_NAME" getent passwd "$desktop_user" >/dev/null 2>&1; then
+        echo "[!] [Alcor] Desktop user '$desktop_user' was not created inside Algol." >&2
+        return 1
+    fi
+
+    log "Preparing the Algol account without an interactive first-login prompt."
+    printf '%s\n' "$password_hash" | sudo -n "$podman_bin" exec -i --user 0 "$CONTAINER_NAME" \
+        bash -c '
+            set -Eeuo pipefail
+            IFS= read -r password_hash
+            user="$1"
+            [[ -n "$password_hash" ]]
+            usermod --password "$password_hash" "$user"
+            rm -f -- "/var/tmp/.${user}.passwd.initialize"
+        ' bash "$desktop_user"
+    unset ALCOR_HOST_PASSWORD_HASH
+}
+
+for required_command in distrobox distrobox-create distrobox-enter podman; do
+    if ! command -v "$required_command" >/dev/null 2>&1; then
+        echo "[!] [Alcor] Required host command is missing: $required_command" >&2
+        exit 1
+    fi
+done
+
+read_packages() {
+    local packages_line
+    packages_line=$(sed -n 's/^PACKAGES://p' "$SELECTION_FILE" 2>/dev/null || true)
+    [[ -z "$packages_line" ]] && return 0
+
+    IFS=',' read -r -a SELECTED_PACKAGES <<< "$packages_line"
+    for package in "${SELECTED_PACKAGES[@]}"; do
+        [[ -n "$package" && "$package" != *[[:space:]]* && "$package" != *,* ]] || {
+            echo "[!] [Alcor] Invalid package name: $package" >&2
+            exit 1
+        }
+    done
+}
+read_community_packages() {
+    local packages_line
+    local package
+    local -a parsed=()
+    local -A seen=()
+
+    packages_line="$(
+        sed -n 's/^COMMUNITY_ALGOL://p' "$SELECTION_FILE" 2>/dev/null || true
+    )"
+
+    [[ -z "$packages_line" ]] && return 0
+
+    IFS=',' read -r -a parsed <<< "$packages_line"
+
+    for package in "${parsed[@]}"; do
+        case "$package" in
+            lightpacket|lightbpf|cza) ;;
+            *)
+                echo "[!] [Alcor] Unsupported Community package: $package" >&2
+                return 1
+                ;;
+        esac
+
+        if [[ -n "${seen[$package]:-}" ]]; then
+            continue
+        fi
+
+        seen["$package"]=1
+        case "$package" in
+            lightpacket|lightbpf)
+                SELECTED_COMMUNITY_PACKAGES+=("$package")
+                ;;
+            cza)
+                SELECTED_COMMUNITY_CLI_TOOLS+=("$package")
+                ;;
+        esac
+    done
+
+    log "Selected Algol Community Python libraries: ${SELECTED_COMMUNITY_PACKAGES[*]:-none}"
+    log "Selected Algol Community CLI tools: ${SELECTED_COMMUNITY_CLI_TOOLS[*]:-none}"
+}
+
+install_algol_base_packages() {
+    local -a packages=(starship)
+
+    log "Ensuring Algol base packages: ${packages[*]}"
+
+    if ! algol_enter \
+        sudo pacman -S --needed --noconfirm "${packages[@]}"; then
+        echo "[!] [Alcor] Failed to install Algol base packages." >&2
+        return 1
+    fi
+
+    log "Verifying Starship inside '$CONTAINER_NAME'..."
+
+    if ! algol_enter starship --version; then
+        echo "[!] [Alcor] Starship installation verification failed." >&2
+        return 1
+    fi
+
+    log "Algol base packages successfully installed and verified."
+}
+
+install_selected_packages() {
+    [ "${#SELECTED_PACKAGES[@]}" -gt 0 ] || return 0
+    if [[ ! -x "$PACMAN_ROUTER" ]]; then
+        echo "[!] [Alcor] Package router is missing or not executable: $PACMAN_ROUTER" >&2
+        return 1
+    fi
+    log "Routing selected packages to the host or '$CONTAINER_NAME': ${SELECTED_PACKAGES[*]}"
+    if ! "$PACMAN_ROUTER" -S --needed --noconfirm "${SELECTED_PACKAGES[@]}"; then
+        echo "[!] [Alcor] Failed to install selected packages: ${SELECTED_PACKAGES[*]}" >&2
+        return 23
+    fi
+}
+install_community_packages() {
+    if (( ${#SELECTED_COMMUNITY_PACKAGES[@]} == 0 )); then
+        log "No Community Python libraries selected for Algol."
+        return 0
+    fi
+
+    log "Installing Python and pip inside '$CONTAINER_NAME'..."
+
+    if ! algol_enter \
+        sudo pacman -S --needed --noconfirm python python-pip; then
+        echo "[!] [Alcor] Failed to install Python and pip inside Algol." >&2
+        return 1
+    fi
+
+    log "Installing Community libraries inside Algol: ${SELECTED_COMMUNITY_PACKAGES[*]}"
+
+    if ! algol_enter \
+        sudo python -m pip install \
+            --disable-pip-version-check \
+            --no-cache-dir \
+            --break-system-packages \
+            --prefix=/usr/local \
+            "${SELECTED_COMMUNITY_PACKAGES[@]}"; then
+
+        echo "[!] [Alcor] Community Python library installation failed." >&2
+        return 1
+    fi
+
+    # Arch's system Python uses /usr/lib/pythonX.Y/site-packages, while
+    # --prefix=/usr/local places third-party packages under
+    # /usr/local/lib/pythonX.Y/site-packages. Register that local directory
+    # with Python so imports and pip metadata lookups can both find it.
+    log "Registering the /usr/local Python package directory inside '$CONTAINER_NAME'..."
+
+    if ! algol_enter sudo bash -c '
+        set -Eeuo pipefail
+        system_site="$(python -c "import sysconfig; print(sysconfig.get_path(\"purelib\"))")"
+        local_site="$(python -c "import sysconfig; print(sysconfig.get_path(\"purelib\", vars={\"base\": \"/usr/local\", \"platbase\": \"/usr/local\"}))")"
+
+        if [[ -z "$system_site" || -z "$local_site" || ! -d "$local_site" ]]; then
+            echo "[!] [Alcor] Could not determine the installed Python site-packages paths." >&2
+            exit 1
+        fi
+
+        install -d -m 0755 "$system_site"
+        printf "%s\n" "$local_site" > "$system_site/alcor-local-prefix.pth"
+        chmod 0644 "$system_site/alcor-local-prefix.pth"
+
+        echo "[Alcor] System site-packages: $system_site"
+        echo "[Alcor] Local site-packages:  $local_site"
+    '; then
+        echo "[!] [Alcor] Could not register /usr/local Python packages for the system interpreter." >&2
+        return 1
+    fi
+
+    log "Verifying Community Python libraries with the active Python interpreter..."
+
+    if ! algol_enter \
+        sudo python -c '
+import importlib.metadata as metadata
+import sys
+
+failed = False
+for distribution in sys.argv[1:]:
+    try:
+        version = metadata.version(distribution)
+    except metadata.PackageNotFoundError:
+        print(f"[!] [Alcor] Python distribution not visible: {distribution}", file=sys.stderr)
+        failed = True
+    else:
+        print(f"[+] [Alcor] Verified {distribution}=={version}")
+
+raise SystemExit(1 if failed else 0)
+' "${SELECTED_COMMUNITY_PACKAGES[@]}"; then
+        echo "[!] [Alcor] Community library verification failed: installed metadata is not visible to the active Python interpreter." >&2
+        return 1
+    fi
+
+    log "Community Python libraries successfully installed and visible in Algol."
+}
+
+install_community_cli_tools() {
+    if (( ${#SELECTED_COMMUNITY_CLI_TOOLS[@]} == 0 )); then
+        log "No Community CLI tools selected for Algol."
+        return 0
+    fi
+
+    for community_tool in "${SELECTED_COMMUNITY_CLI_TOOLS[@]}"; do
+        case "$community_tool" in
+            cza)
+                log "Installing curl inside '$CONTAINER_NAME' for the CZA installer..."
+                algol_enter \
+                    sudo pacman -S --needed --noconfirm curl
+
+                log "Downloading and syntax-checking the CZA installer inside '$CONTAINER_NAME'."
+                if ! algol_enter sudo bash -c '
+                    set -Eeuo pipefail
+                    installer="$(mktemp)"
+                    cleanup() { rm -f "$installer"; }
+                    trap cleanup EXIT
+                    curl --fail --silent --show-error --location \
+                        --connect-timeout 10 --max-time 120 \
+                        "https://gitlab.com/ranonimolan/cza/-/raw/main/install.sh" \
+                        -o "$installer"
+                    bash -n "$installer"
+                    bash "$installer" --global
+                    command -v cza >/dev/null
+                '; then
+                    echo "[!] [Alcor] CZA installation or verification failed inside Algol." >&2
+                    return 1
+                fi
+                log "CZA installed system-wide inside '$CONTAINER_NAME'."
+                ;;
+            *)
+                echo "[!] [Alcor] Unsupported Algol Community CLI tool: $community_tool" >&2
+                return 1
+                ;;
+        esac
+    done
+}
+
+configure_blackarch_repo() {
+    log "Ensuring BlackArch repository inside '$CONTAINER_NAME'..."
+    algol_enter bash -c '
+        set -Eeuo pipefail
+        temp_dir="$(mktemp -d)"
+        trap "rm -rf -- \"$temp_dir\"" EXIT
+
+        ensure_blackarch_repo_config() {
+            local mirrorlist_path="/etc/pacman.d/blackarch-mirrorlist"
+
+            if [[ ! -s "$mirrorlist_path" ]]; then
+                echo "[Alcor] BlackArch strap did not configure its mirror list; fetching it directly."
+                curl -fsSL --connect-timeout 10 --max-time 60 \
+                    https://blackarch.org/blackarch-mirrorlist \
+                    -o "$temp_dir/blackarch-mirrorlist"
+                sudo install -m 0644 "$temp_dir/blackarch-mirrorlist" "$mirrorlist_path"
+            fi
+
+            if ! grep -qE "^[[:space:]]*\\[blackarch\\][[:space:]]*$" /etc/pacman.conf; then
+                printf "\\n[blackarch]\\nInclude = %s\\n" "$mirrorlist_path" |
+                    sudo tee -a /etc/pacman.conf >/dev/null
+            fi
+        }
+
+        disable_strap_full_upgrade() {
+            local strap_path="$1"
+            if ! grep -q "^pacman_upgrade()$" "$strap_path"; then
+                echo "[!] [Alcor] Official BlackArch strap.sh has an unexpected upgrade function; refusing to run it." >&2
+                return 1
+            fi
+            sed -i "/^pacman_upgrade()$/,/^}/c\\
+pacman_upgrade()\\
+{\\
+  echo \\\"[!] Skipping full system upgrade as requested.\\\"\\
+}" "$strap_path"
+            grep -qF "Skipping full system upgrade as requested." "$strap_path" || {
+                echo "[!] [Alcor] Could not safely disable the full-system-upgrade prompt in BlackArch strap.sh." >&2
+                return 1
+            }
+        }
+
+        run_official_blackarch_strap() {
+            local strap_path="$1"
+            local timeout_seconds="${ALCOR_BLACKARCH_STRAP_TIMEOUT:-600}"
+            local status
+
+            echo "[Alcor] Running the official BlackArch bootstrap. Its signed keyring package will be verified against the trusted signer list published by BlackArch."
+            if sudo timeout --foreground --signal=TERM --kill-after=20s "$timeout_seconds" \
+                env PATH=/usr/bin:/bin bash "$strap_path"; then
+                return 0
+            else
+                status=$?
+            fi
+
+            if [[ "$status" -eq 124 || "$status" -eq 137 ]]; then
+                echo "[!] [Alcor] Official BlackArch bootstrap exceeded ${timeout_seconds}s. No signature checks were bypassed and no unverified key was imported." >&2
+            else
+                echo "[!] [Alcor] Official BlackArch bootstrap failed (exit $status). Its signature-verification error is being preserved; Alcor will not auto-trust an unverified key bundle." >&2
+            fi
+            return "$status"
+        }
+
+        command -v curl >/dev/null 2>&1 || sudo pacman -S --needed --noconfirm curl
+
+        repo_configured=false
+        if grep -qE "^[[:space:]]*\\[blackarch\\][[:space:]]*$" /etc/pacman.conf; then
+            repo_configured=true
+        fi
+
+        keyring_installed=false
+        if sudo pacman -Q blackarch-keyring >/dev/null 2>&1; then
+            keyring_installed=true
+        fi
+
+        if [[ "$repo_configured" != true || "$keyring_installed" != true ]]; then
+            echo "[Alcor] BlackArch repository/keyring needs initialization. Downloading official strap.sh."
+            curl -fsSL --connect-timeout 10 --max-time 60 \
+                https://blackarch.org/strap.sh -o "$temp_dir/strap.sh"
+            chmod 0755 "$temp_dir/strap.sh"
+            disable_strap_full_upgrade "$temp_dir/strap.sh"
+            run_official_blackarch_strap "$temp_dir/strap.sh"
+        else
+            echo "[Alcor] BlackArch repository and keyring package are already present."
+        fi
+
+        ensure_blackarch_repo_config
+        echo "[Alcor] Synchronizing BlackArch package databases."
+        sudo pacman -Sy --noconfirm
+        if [[ ! -s /var/lib/pacman/sync/blackarch.db ]]; then
+            echo "[!] [Alcor] BlackArch database is still missing after synchronization; refusing to continue." >&2
+            exit 1
+        fi
+
+        if ! sudo pacman -Q blackarch-keyring >/dev/null 2>&1; then
+            echo "[Alcor] Installing the BlackArch keyring package from the configured repository."
+            sudo pacman -S --needed --noconfirm blackarch-keyring
+        fi
+        echo "[Alcor] BlackArch repository and keyring are configured."
+    '
+}
+read_packages
+read_community_packages 
+
+if distrobox list --root --no-color | grep -qw "$CONTAINER_NAME"; then
+    log "'$CONTAINER_NAME' rootful container already exists."
+    if is_firstboot_rootful; then
+        PODMAN_BIN="${ALCOR_PODMAN_BIN:-/usr/bin/podman}"
+        if ! sudo -n "$PODMAN_BIN" inspect --format '{{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null | grep -qx true; then
+            sudo -n "$PODMAN_BIN" start "$CONTAINER_NAME" >/dev/null
+        fi
+        user_ready=false
+        for attempt in {1..60}; do
+            if sudo -n "$PODMAN_BIN" exec --user 0 "$CONTAINER_NAME" getent passwd "${ALCOR_DESKTOP_USER:-$USER}" >/dev/null 2>&1; then
+                user_ready=true
+                break
+            fi
+            sleep 1
+        done
+        [[ "$user_ready" == true ]] || { echo "[!] [Alcor] Algol desktop user is not ready." >&2; exit 1; }
+        configure_firstboot_container_account
+    fi
+    configure_blackarch_repo
+    install_algol_base_packages
+    install_selected_packages
+    install_community_packages
+    install_community_cli_tools
+    log "'$CONTAINER_NAME' package installation completed."
+    exit 0
+fi
+
+if distrobox list --no-color | grep -qw "$CONTAINER_NAME"; then
+    echo "[!] [Alcor] An existing rootless '$CONTAINER_NAME' was found." >&2
+    echo "[!] [Alcor] It will be left untouched. A separate rootful container will be created; installed packages are NOT copied automatically." >&2
+fi
+
+log "Deploying rootful 'algol' with the Distrobox base utilities..."
+distrobox-create \
+    --root \
+    --image "$CONTAINER_IMAGE" \
+    --name "$CONTAINER_NAME" \
+    --additional-packages "$CONTAINER_ADDITIONAL_PACKAGES" \
+    --yes
+
+if is_firstboot_rootful; then
+    PODMAN_BIN="${ALCOR_PODMAN_BIN:-/usr/bin/podman}"
+    if ! sudo -n "$PODMAN_BIN" inspect --format '{{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null | grep -qx true; then
+        sudo -n "$PODMAN_BIN" start "$CONTAINER_NAME" >/dev/null
+    fi
+
+    user_ready=false
+    for attempt in {1..60}; do
+        if sudo -n "$PODMAN_BIN" exec --user 0 "$CONTAINER_NAME" getent passwd "${ALCOR_DESKTOP_USER:-$USER}" >/dev/null 2>&1; then
+            user_ready=true
+            break
+        fi
+        sleep 1
+    done
+    if [[ "$user_ready" != true ]]; then
+        echo "[!] [Alcor] Algol did not finish creating its desktop user." >&2
+        exit 1
+    fi
+    configure_firstboot_container_account
+else
+    log "Starting container for the first time..."
+    algol_enter echo "Container is active."
+fi
+
+log "Waiting for system services to settle..."
+sleep 2
+
+configure_blackarch_repo
+install_algol_base_packages
+install_selected_packages
+
+install_community_packages
+install_community_cli_tools
+log "'algol' environment, BlackArch repo, selected packages, and Community components successfully deployed!"
